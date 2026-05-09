@@ -1,0 +1,187 @@
+#!/bin/bash
+# 代理切换脚本
+#
+# 用法 A（立即生效，当前shell）:
+#   eval "$(proxy-switch home)"
+#   eval "$(proxy-switch intel)"
+#   eval "$(proxy-switch off)"
+#
+# 用法 B（仅写配置，新终端生效）:
+#   proxy-switch home
+#   proxy-switch intel
+#   proxy-switch off
+#   proxy-switch status
+
+CLASH_HTTP="http://127.0.0.1:7897"
+CLASH_SOCKS="socks5://127.0.0.1:7897"
+INTEL_HTTP="http://child-prc.intel.com:913"
+INTEL_SOCKS="socks5://child-prc.intel.com:913"
+INTEL_NOPROXY="localhost,127.0.0.1,.intel.com,127.0.0.0/8,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+
+APT_CONF="/etc/apt/apt.conf.d/99proxy-switch"
+MARKER="# >>> proxy-switch >>>"
+END_MARKER="# <<< proxy-switch <<<"
+
+# 判断是否被 source（用于即时生效模式）
+if [ -n "$BASH_SOURCE" ] && [ "$1" = "--eval" ]; then
+    EVAL_MODE=true
+    shift
+else
+    EVAL_MODE=false
+fi
+
+# ---- 输出 export 语句（供 eval 使用） ----
+do_home() {
+    cat <<'EOF'
+HTTP_PROXY="http://127.0.0.1:7897"; export HTTP_PROXY
+HTTPS_PROXY="http://127.0.0.1:7897"; export HTTPS_PROXY
+http_proxy="http://127.0.0.1:7897"; export http_proxy
+https_proxy="http://127.0.0.1:7897"; export https_proxy
+ALL_PROXY="socks5://127.0.0.1:7897"; export ALL_PROXY
+all_proxy="socks5://127.0.0.1:7897"; export all_proxy
+NO_PROXY="localhost,127.0.0.1,.intel.com,127.0.0.0/8,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"; export NO_PROXY
+no_proxy="localhost,127.0.0.1,.intel.com,127.0.0.0/8,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"; export no_proxy
+EOF
+}
+
+do_intel() {
+    cat <<'EOF'
+HTTP_PROXY="http://child-prc.intel.com:913"; export HTTP_PROXY
+HTTPS_PROXY="http://child-prc.intel.com:913"; export HTTPS_PROXY
+http_proxy="http://child-prc.intel.com:913"; export http_proxy
+https_proxy="http://child-prc.intel.com:913"; export https_proxy
+ALL_PROXY="socks5://child-prc.intel.com:913"; export ALL_PROXY
+all_proxy="socks5://child-prc.intel.com:913"; export all_proxy
+NO_PROXY="localhost,127.0.0.1,.intel.com,127.0.0.0/8,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"; export NO_PROXY
+no_proxy="localhost,127.0.0.1,.intel.com,127.0.0.0/8,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"; export no_proxy
+EOF
+}
+
+do_off() {
+    cat <<'EOF'
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy 2>/dev/null
+EOF
+}
+
+# ---- 写 Shell 配置文件（持久化） ----
+write_shell_config() {
+    local exports="$1"
+    local tmpbash=$(mktemp)
+    local tmpprof=$(mktemp)
+    sed "/${MARKER}/,/ ${END_MARKER}/d" ~/.bashrc > "$tmpbash"
+    sed "/${MARKER}/,/ ${END_MARKER}/d" ~/.profile > "$tmpprof" 2>/dev/null || true
+
+    if [ -n "$exports" ]; then
+        {
+            echo "$MARKER"
+            echo "$exports" | sed 's/^/export /'
+            echo "$END_MARKER"
+        } >> "$tmpbash"
+
+        {
+            echo "$MARKER"
+            echo "$exports" | sed 's/^/export /'
+            echo "$END_MARKER"
+        } >> "$tmpprof"
+    fi
+
+    mv "$tmpbash" ~/.bashrc
+    mv "$tmpprof" ~/.profile
+}
+
+# ---- apt 配置 ----
+write_apt_proxy() {
+    if [ -z "$1" ]; then
+        sudo rm -f "$APT_CONF" 2>/dev/null && echo "[apt] 已清除" || echo "[apt] 清除失败（需手动sudo rm $APT_CONF）"
+    else
+        echo "Acquire::http::Proxy \"${1}\";" | sudo tee "$APT_CONF" > /dev/null
+        echo "Acquire::https::Proxy \"${1}\";" | sudo tee -a "$APT_CONF" > /dev/null && echo "[apt] 已设置" || echo "[apt] 设置失败"
+    fi
+}
+
+# ---- systemd 环境（GUI应用代理） ----
+write_systemd_proxy() {
+    local HTTP="$1"
+    local SOCKS="$2"
+    local NO_PROXY="$3"
+
+    if [ -n "$HTTP" ]; then
+        systemctl --user set-environment HTTP_PROXY="$HTTP" 2>/dev/null && echo "[systemd] HTTP_PROXY=$HTTP"
+        systemctl --user set-environment HTTPS_PROXY="$HTTP" 2>/dev/null && echo "[systemd] HTTPS_PROXY=$HTTP"
+        systemctl --user set-environment ALL_PROXY="$SOCKS" 2>/dev/null && echo "[systemd] ALL_PROXY=$SOCKS"
+        systemctl --user set-environment http_proxy="$HTTP" 2>/dev/null
+        systemctl --user set-environment https_proxy="$HTTP" 2>/dev/null
+        systemctl --user set-environment all_proxy="$SOCKS" 2>/dev/null
+        systemctl --user set-environment NO_PROXY="$NO_PROXY" 2>/dev/null && echo "[systemd] NO_PROXY=..."
+        systemctl --user set-environment no_proxy="$NO_PROXY" 2>/dev/null
+    else
+        systemctl --user unset-environment HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy 2>/dev/null && echo "[systemd] 已清除代理"
+    fi
+}
+
+# ---- 主逻辑 ----
+case "${1:-}" in
+    home)
+        if $EVAL_MODE; then
+            do_home
+        else
+            echo "==> 切换到 Clash (127.0.0.1:7897)"
+            write_shell_config "$(do_home | sed 's/;.*//')"
+            write_apt_proxy "http://127.0.0.1:7897"
+            write_systemd_proxy "$CLASH_HTTP" "$CLASH_SOCKS" "$INTEL_NOPROXY"
+            echo ""
+            echo "新终端生效。当前shell用以下命令立即生效:"
+            echo "  eval \"\$(proxy-switch --eval home)\""
+        fi
+        ;;
+    intel)
+        if $EVAL_MODE; then
+            do_intel
+        else
+            echo "==> 切换到公司代理 (child-prc.intel.com:913)"
+            write_shell_config "$(do_intel | sed 's/;.*//')"
+            write_apt_proxy "http://child-prc.intel.com:913"
+            write_systemd_proxy "$INTEL_HTTP" "$INTEL_SOCKS" "$INTEL_NOPROXY"
+            echo ""
+            echo "新终端生效。当前shell用以下命令立即生效:"
+            echo "  eval \"\$(proxy-switch --eval intel)\""
+        fi
+        ;;
+    off)
+        if $EVAL_MODE; then
+            do_off
+        else
+            echo "==> 关闭所有代理"
+            write_shell_config ""
+            sudo rm -f "$APT_CONF" 2>/dev/null
+            write_systemd_proxy "" "" ""
+            echo ""
+            echo "当前shell立即生效:"
+            echo "  eval \"\$(proxy-switch --eval off)\""
+        fi
+        ;;
+    status)
+        echo "=== Shell 环境变量 ==="
+        echo "  HTTP_PROXY : $HTTP_PROXY"
+        echo "  HTTPS_PROXY: $HTTPS_PROXY"
+        echo "  ALL_PROXY  : $ALL_PROXY"
+        echo "  NO_PROXY   : $NO_PROXY"
+        echo ""
+        echo "=== apt 配置 ==="
+        if [ -f "$APT_CONF" ]; then cat "$APT_CONF"; else echo "  (未设置)"; fi
+        echo ""
+        echo "=== systemd 环境 ==="
+        systemctl --user show-environment 2>/dev/null | grep -i proxy || echo "  (无代理设置)"
+        ;;
+    *)
+        echo "用法:"
+        echo "  proxy-switch home          # 切换到 Clash（新终端生效）"
+        echo "  proxy-switch intel         # 切换到公司代理（新终端生效）"
+        echo "  proxy-switch off           # 关闭代理"
+        echo "  proxy-switch status        # 查看状态"
+        echo ""
+        echo "  eval \"\$(proxy-switch --eval home)\"   # 立即在当前shell生效"
+        echo "  eval \"\$(proxy-switch --eval intel)\"  # 立即在当前shell生效"
+        exit 1
+        ;;
+esac
